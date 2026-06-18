@@ -9,7 +9,9 @@ from typing import Tuple
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Używane urządzenie obliczeniowe: {device}")
-
+#sprawdzic srednia granice plastycznosci i nie przekraczac naprezen z granicy plastycznosci
+#naprezenie zostaje - sprawdzic pole naprezen, policzyc intensywnosc naprezenia w module testowym
+#co z mes - byly robione porownania z katedra informatyki, ale bedziemy to sprawdzać
 # ── 1. Parametry ──────────────────────────────────────────────────────────────
 #sprawdzic jednostki!, model bazowy, nie musi miec sensu, wziąć materiały w stylu gąbka (sprężysty), stal (200 GPa), tytan/miedz (110GPa), aluminium (70GPa) - do sprawdzenia
 LENGTH = 1.0                 # 1m x 1m [m] Wymiar płyty
@@ -24,7 +26,8 @@ NEURONS_PER_LAYER = 80
 EPOCHS = 30000               
 LEARNING_RATE = 0.002        
 LOG_INTERVAL = 500           
-PINN_INIT_SEED = 42          
+PINN_INIT_SEED = 42  
+STRAIN = 1               # 10 MPa, mniej niz miekka miedz (30-70 MPa?)
 
 # ── 2. Architektura Sieci ─────────────────────────────────────────────────────
 class PINN(nn.Module):
@@ -173,7 +176,7 @@ class Loss:
         # Prawa krawędź (Obciążenie) - sprawdzic jak dziala sila
         xr, yr, er = b_r
         s_xx_r, _, s_xy_r = self.get_stresses(pinn, xr, yr, er)
-        force_mask = (yr >= 0.9).float()
+        force_mask = (yr >= 0.9).float() * STRAIN
         loss_right = ((s_xx_r - force_mask)**2 + s_xy_r**2).mean()
 
         return loss_d1 + loss_d2 + loss_left + loss_bottom + loss_top + loss_right

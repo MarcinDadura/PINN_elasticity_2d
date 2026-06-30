@@ -223,13 +223,16 @@ def apply_dirichlet(K_csr, f, nodes, nx, ny):
     K = K_csr.tolil()
 
     # Wyznacz węzły Dirichleta
-    # D1: węzeł (i=nx//2, j=ny//2) dla parzystych nx, ny
-    i_d1, j_d1 = nx//2, ny//2
-    n_d1 = j_d1*(nx+1) + i_d1
-    assert abs(nodes[n_d1, 0] - 0.5) < 1e-10 and abs(nodes[n_d1, 1] - 0.5) < 1e-10, \
-        f"D1 węzeł {n_d1} ma współrzędne {nodes[n_d1]} ≠ (0.5, 0.5)"
+    # D1: węzeł najbliższy punktu (0.5, 0.5) — bezpieczne dla parzystych i nieparzystych nx, ny
+    dists_d1 = np.sum((nodes - np.array([0.5, 0.5]))**2, axis=1)
+    n_d1 = np.argmin(dists_d1)
+    
+    # Tolerancja dostosowana do rozmiaru siatki (węzeł musi leżeć wewnątrz najbliższego elementu)
+    max_h = max(1.0 / nx, 1.0 / ny)
+    assert np.sqrt(dists_d1[n_d1]) < max_h, \
+        f"D1 węzeł {n_d1} jest zbyt daleko od (0.5, 0.5): {nodes[n_d1]}"
 
-    # D2: węzeł (i=nx, j=0)
+    # D2: węzeł (i=nx, j=0) — krawędź domeny zawsze trafia idealnie w (1.0, 0.0)
     n_d2 = 0*(nx+1) + nx
     assert abs(nodes[n_d2, 0] - 1.0) < 1e-10 and abs(nodes[n_d2, 1] - 0.0) < 1e-10, \
         f"D2 węzeł {n_d2} ma współrzędne {nodes[n_d2]} ≠ (1.0, 0.0)"

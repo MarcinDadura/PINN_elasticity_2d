@@ -3,13 +3,16 @@ import time
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
-
-# Importujemy klasy i funkcje z Twoich plików
-import PINN_elasticity_2d_baseline as base
-import PINN_elasticity_2d_param as param
-import torch
 import psutil
 import platform
+
+# Importujemy klasy i funkcje z Twoich plików PINN
+import PINN_elasticity_2d_baseline as base
+import PINN_elasticity_2d_param as param
+
+# Importujemy MES do bezpośredniego porównania
+import fem_elasticity_2d
+import fem_highres
 
 print(f"Procesor: {platform.processor()}")
 print(f"Rdzenie fizyczne: {psutil.cpu_count(logical=False)}")
@@ -199,6 +202,7 @@ def train_and_save_baseline(e_target, epochs):
     plt.tight_layout()
     plot_path = os.path.join(f"models/models_baseline", f"baseline_plot_{e_target}.png")
     plt.savefig(plot_path)
+    plt.close()
     print(f"Wykres przebiegu nauki zapisano do: {plot_path}")
     return trained_pinn, train_time
 
@@ -255,6 +259,7 @@ def train_and_save_param(epochs):
     plt.tight_layout()
     plot_path = os.path.join(f"models/models_param", "param_plot.png")
     plt.savefig(plot_path)
+    plt.close()
     print(f"Wykres przebiegu nauki zapisano do: {plot_path}")
     return trained_pinn, train_time
 
@@ -313,6 +318,41 @@ def save_comparison_plot(u_b, v_b, u_p, v_p, e_test, suffix=""):
     plt.close() # Zamknięcie figury zapobiega nakładaniu się wykresów w pamięci
     print(f"Wykresy zapisano jako models/comparison_plots/comparison_E{e_test}_{suffix}.png")
 
+def save_mes_difference_plot(du_b, dv_b, du_p, dv_p, e_test):
+    """
+    Rysuje mapy ciepła z bezwzględnymi błędami między wynikami MES a modelami PINN.
+    """
+    fig, axes = plt.subplots(2, 2, figsize=(18, 15))
+    fig.suptitle(f'Bezwzględna różnica: MES vs PINN (E = {e_test} GPa)', fontsize=20)
+    
+    u_max = max(np.max(du_b), np.max(du_p))
+    v_max = max(np.max(dv_b), np.max(dv_p))
+    
+    u_kwargs = {'extent': [0, 1, 0, 1], 'origin': 'lower', 'cmap': 'magma', 'vmin': 0, 'vmax': u_max}
+    v_kwargs = {'extent': [0, 1, 0, 1], 'origin': 'lower', 'cmap': 'magma', 'vmin': 0, 'vmax': v_max}
+    
+    im0 = axes[0, 0].imshow(du_b, **u_kwargs)
+    axes[0, 0].set_title(f"|MES - Baseline| : U")
+    fig.colorbar(im0, ax=axes[0, 0])
+
+    im1 = axes[0, 1].imshow(du_p, **u_kwargs)
+    axes[0, 1].set_title(f"|MES - Parametric| : U")
+    fig.colorbar(im1, ax=axes[0, 1])
+
+    im2 = axes[1, 0].imshow(dv_b, **v_kwargs)
+    axes[1, 0].set_title(f"|MES - Baseline| : V")
+    fig.colorbar(im2, ax=axes[1, 0])
+
+    im3 = axes[1, 1].imshow(dv_p, **v_kwargs)
+    axes[1, 1].set_title(f"|MES - Parametric| : V")
+    fig.colorbar(im3, ax=axes[1, 1])
+    
+    plt.tight_layout()
+    diff_path = f"models/comparison_plots/diff_mes_E{e_test}.png"
+    plt.savefig(diff_path, dpi=150)
+    plt.close()
+    print(f" [INFO] Wykres różnic z MES zapisano do: {diff_path}")
+
 def evaluate_and_compare(model_b, model_p, e_test, report_file, iter, resolution=1000):
     print(f"\n[{e_test}] --- Rozpoczynam ewaluację na siatce {resolution}x{resolution} dla E = {e_test} ---")
     model_b.eval()
@@ -356,6 +396,237 @@ def evaluate_and_compare(model_b, model_p, e_test, report_file, iter, resolution
                 f.write(f" * {key}: {value:.6e}\n")
     
     return u_b_np, v_b_np, u_p_np, v_p_np
+
+def evaluate_and_compare_with_fem(model_b, model_p, e_test, report_file, resolution=100):
+    """
+    Uruchamia symulację MES na zadanej siatce i porównuje wygenerowane wyniki punkt po punkcie
+    z modelem bazowym oraz parametrycznym PINN. Oczekuje siatki jednolitej, która naturalnie
+    pokrywa się z węzłami MES.
+    """
+    print(f"\n[MES vs PINN] Obliczenia MES dla E = {e_test} GPa na gęstej siatce {resolution}x{resolution}...")
+    
+    # Krok 1: Weryfikacja i przygotowanie MES (Wymiary: resolution to liczba węzłów na oś)
+    nx, ny = resolution - 1, resolution - 1
+    
+    # Dynamiczne nadpisanie wartości w module MES na użytek tego materiału
+    fem_elasticity_2d.E = e_test
+    fem_elasticity_2d._c = e_test / (1.0 - fem_elasticity_2d.NU**2)
+    fem_elasticity_2d.D_MAT = fem_elasticity_2d._c * np.array([
+        [1.0, fem_elasticity_2d.NU, 0.0],
+        [fem_elasticity_2d.NU, 1.0, 0.0],
+        [0.0, 0.0, (1.0 - fem_elasticity_2d.NU)/2.0]
+    ])
+    
+    # Budowa i rozwiązanie MES używając optymalizatora SuperLU / COO
+    nodes, elems = fem_elasticity_2d.make_mesh(nx, ny)
+    K = fem_highres.assemble_K_fast(nodes, elems)
+    f = fem_elasticity_2d.assemble_neumann(nodes, nx, ny)  # Neuman ma tx=1.0, dopasowane do PINN
+    K_mod, f_mod = fem_elasticity_2d.apply_dirichlet(K, f, nodes, nx, ny)
+    
+    t0_mes = time.perf_counter()
+    u_all = fem_highres.solve_system(K_mod, f_mod)
+    print(f" [INFO] Czas rozwiązywania MES: {time.perf_counter()-t0_mes:.2f} s")
+    
+    u_fem = u_all[0::2]
+    v_fem = u_all[1::2]
+    
+    # Krok 2: Pobieranie przemieszczeń PINN na dokładnie Tych Samych Węzłach
+    model_b.eval()
+    model_p.eval()
+    
+    t_nodes_x = torch.tensor(nodes[:, 0], dtype=torch.float32, device=device).unsqueeze(1)
+    t_nodes_y = torch.tensor(nodes[:, 1], dtype=torch.float32, device=device).unsqueeze(1)
+    t_nodes_e = torch.full_like(t_nodes_x, e_test)
+    
+    with torch.no_grad():
+        u_b_p, v_b_p = model_b(t_nodes_x, t_nodes_y)
+        u_p_p, v_p_p = model_p(t_nodes_x, t_nodes_y, t_nodes_e)
+        
+    u_b_p = u_b_p.cpu().numpy().flatten()
+    v_b_p = v_b_p.cpu().numpy().flatten()
+    u_p_p = u_p_p.cpu().numpy().flatten()
+    v_p_p = v_p_p.cpu().numpy().flatten()
+    
+    # Krok 3: Analiza błędów (MES - PINN)
+    diff_u_b = np.abs(u_fem - u_b_p)
+    diff_v_b = np.abs(v_fem - v_b_p)
+    diff_u_p = np.abs(u_fem - u_p_p)
+    diff_v_p = np.abs(v_fem - v_p_p)
+    
+    stats = {
+        "MES vs Baseline U - Średni błąd (MAE)": np.mean(diff_u_b),
+        "MES vs Baseline U - Max Błąd": np.max(diff_u_b),
+        "MES vs Parametric U - Średni błąd (MAE)": np.mean(diff_u_p),
+        "MES vs Parametric U - Max Błąd": np.max(diff_u_p),
+        "MES vs Baseline V - Średni błąd (MAE)": np.mean(diff_v_b),
+        "MES vs Baseline V - Max Błąd": np.max(diff_v_b),
+        "MES vs Parametric V - Średni błąd (MAE)": np.mean(diff_v_p),
+        "MES vs Parametric V - Max Błąd": np.max(diff_v_p),
+    }
+    
+    print("\nSTATYSTYKI BŁĘDÓW MES vs PINN:")
+    for k, v in stats.items():
+        print(f"  * {k}: {v:.6e}")
+        
+    with open(report_file, "a", encoding="utf-8") as f:
+        f.write(f"\n=== PORÓWNANIE Z MES (E={e_test}, siatka {resolution}x{resolution}) ===\n")
+        for k, v in stats.items():
+            f.write(f" * {k}: {v:.6e}\n")
+            
+    # Krok 4: Transformacja macierzy do [x_idx, y_idx] na potrzeby VTK i plotera
+    # meshgrid w MES ('xy') układa X najszybciej, reshape() ułoży X w wierszach
+    # Transponujemy (.T), by pasowało pod resztę konwencji.
+    diff_u_b_2d = diff_u_b.reshape(resolution, resolution).T
+    diff_v_b_2d = diff_v_b.reshape(resolution, resolution).T
+    diff_u_p_2d = diff_u_p.reshape(resolution, resolution).T
+    diff_v_p_2d = diff_v_p.reshape(resolution, resolution).T
+    
+    save_mes_difference_plot(diff_u_b_2d, diff_v_b_2d, diff_u_p_2d, diff_v_p_2d, e_test)
+    
+    # Krok 5: Eksport do ParaView
+    os.makedirs("models/paraview/mes", exist_ok=True)
+    
+    # 5a. Eksport "czystych" przemieszczeń z symulacji MES
+    # Wektory u_fem i v_fem są płaskie (1D), więc najpierw zamieniamy je na macierz 2D
+    # i transponujemy (.T), by układ osi zgadzał się z formatem VTK (zmienna X najszybciej).
+    u_fem_2d = u_fem.reshape(resolution, resolution).T
+    v_fem_2d = v_fem.reshape(resolution, resolution).T
+    
+    vtk_mes_file = f"models/paraview/mes/displacement_mes_E{e_test}.vtk"
+    export_to_vtk(vtk_mes_file, u_fem_2d, v_fem_2d, resolution, length=1.0)
+    
+    # 5b. Eksport map różnic (błędów bezwzględnych MES vs PINN)
+    vtk_base_diff = f"models/paraview/baseline/diff_mes_baseline_E{e_test}.vtk"
+    vtk_param_diff = f"models/paraview/param/diff_mes_param_E{e_test}.vtk"
+    
+    export_to_vtk(vtk_base_diff, diff_u_b_2d, diff_v_b_2d, resolution, length=1.0)
+    export_to_vtk(vtk_param_diff, diff_u_p_2d, diff_v_p_2d, resolution, length=1.0)
+    
+    print(f" [INFO] Wyeksportowano wyniki MES oraz mapy różnic MES-PINN do formatu VTK w folderze: models/paraview/")
+
+def evaluate_and_compare_with_fem_percent(model_b, model_p, e_test, report_file, resolution=100):
+    """
+    Uruchamia symulację MES na zadanej siatce i porównuje wygenerowane wyniki punkt po punkcie
+    z modelem bazowym oraz parametrycznym PINN. Oczekuje siatki jednolitej, która naturalnie
+    pokrywa się z węzłami MES.
+    Dodatkowo liczy błędy względne procentowe.
+    """
+    print(f"\n[MES vs PINN] Obliczenia MES dla E = {e_test} GPa na gęstej siatce {resolution}x{resolution}...")
+    
+    # Krok 1: Weryfikacja i przygotowanie MES
+    nx, ny = resolution - 1, resolution - 1
+    
+    # Dynamiczne nadpisanie wartości w module MES na użytek tego materiału
+    fem_elasticity_2d.E = e_test
+    fem_elasticity_2d._c = e_test / (1.0 - fem_elasticity_2d.NU**2)
+    fem_elasticity_2d.D_MAT = fem_elasticity_2d._c * np.array([
+        [1.0, fem_elasticity_2d.NU, 0.0],
+        [fem_elasticity_2d.NU, 1.0, 0.0],
+        [0.0, 0.0, (1.0 - fem_elasticity_2d.NU)/2.0]
+    ])
+    
+    # Budowa i rozwiązanie MES
+    nodes, elems = fem_elasticity_2d.make_mesh(nx, ny)
+    K = fem_highres.assemble_K_fast(nodes, elems)
+    f = fem_elasticity_2d.assemble_neumann(nodes, nx, ny)  
+    K_mod, f_mod = fem_elasticity_2d.apply_dirichlet(K, f, nodes, nx, ny)
+    
+    t0_mes = time.perf_counter()
+    u_all = fem_highres.solve_system(K_mod, f_mod)
+    print(f" [INFO] Czas rozwiązywania MES: {time.perf_counter()-t0_mes:.2f} s")
+    
+    u_fem = u_all[0::2]
+    v_fem = u_all[1::2]
+    
+    # Krok 2: Pobieranie przemieszczeń PINN na dokładnie Tych Samych Węzłach
+    model_b.eval()
+    model_p.eval()
+    
+    t_nodes_x = torch.tensor(nodes[:, 0], dtype=torch.float32, device=device).unsqueeze(1)
+    t_nodes_y = torch.tensor(nodes[:, 1], dtype=torch.float32, device=device).unsqueeze(1)
+    t_nodes_e = torch.full_like(t_nodes_x, e_test)
+    
+    with torch.no_state_grad() if hasattr(torch, "no_state_grad") else torch.no_grad():
+        u_b_p, v_b_p = model_b(t_nodes_x, t_nodes_y)
+        u_p_p, v_p_p = model_p(t_nodes_x, t_nodes_y, t_nodes_e)
+        
+    u_b_p = u_b_p.cpu().numpy().flatten()
+    v_b_p = v_b_p.cpu().numpy().flatten()
+    u_p_p = u_p_p.cpu().numpy().flatten()
+    v_p_p = v_p_p.cpu().numpy().flatten()
+    
+    # Krok 3: Analiza błędów bezwzględnych i względnych (MES - PINN)
+    diff_u_b = np.abs(u_fem - u_b_p)
+    diff_v_b = np.abs(v_fem - v_b_p)
+    diff_u_p = np.abs(u_fem - u_p_p)
+    diff_v_p = np.abs(v_fem - v_p_p)
+
+    # --- NOWE: Obliczanie błędu względnego (%) ---
+    # Unikamy dzielenia przez zero: liczymy błąd względny tylko tam, 
+    # gdzie przemieszczenie MES jest większe niż mała wartość progowa (np. 1% maksymalnego przemieszczenia)
+    threshold_u = np.max(np.abs(u_fem)) * 0.01
+    threshold_v = np.max(np.abs(v_fem)) * 0.01
+
+    mask_u = np.abs(u_fem) > threshold_u
+    mask_v = np.abs(v_fem) > threshold_v
+
+    # Funkcja pomocnicza do bezpiecznego liczenia średniego błędu procentowego (MAPE)
+    def calc_mape(diff, true_val, mask):
+        if np.sum(mask) == 0: return 0.0
+        return np.mean((diff[mask] / np.abs(true_val[mask]))) * 100.0
+
+    mape_u_b = calc_mape(diff_u_b, u_fem, mask_u)
+    mape_v_b = calc_mape(diff_v_b, v_fem, mask_v)
+    mape_u_p = calc_mape(diff_u_p, u_fem, mask_u)
+    mape_v_p = calc_mape(diff_v_p, v_fem, mask_v)
+    
+    stats = {
+        "MES vs Baseline U - Średni błąd abs. (MAE)": np.mean(diff_u_b),
+        "MES vs Baseline U - Max Błąd abs.": np.max(diff_u_b),
+        "MES vs Baseline U - Średni błąd względny (MAPE %)": mape_u_b,
+        
+        "MES vs Parametric U - Średni błąd abs. (MAE)": np.mean(diff_u_p),
+        "MES vs Parametric U - Max Błąd abs.": np.max(diff_u_p),
+        "MES vs Parametric U - Średni błąd względny (MAPE %)": mape_u_p,
+        
+        "MES vs Baseline V - Średni błąd abs. (MAE)": np.mean(diff_v_b),
+        "MES vs Baseline V - Max Błąd abs.": np.max(diff_v_b),
+        "MES vs Baseline V - Średni błąd względny (MAPE %)": mape_v_b,
+        
+        "MES vs Parametric V - Średni błąd abs. (MAE)": np.mean(diff_v_p),
+        "MES vs Parametric V - Max Błąd abs.": np.max(diff_v_p),
+        "MES vs Parametric V - Średni błąd względny (MAPE %)": mape_v_p,
+    }
+    
+    print("\nSTATYSTYKI BŁĘDÓW MES vs PINN:")
+    for k, v in stats.items():
+        if "MAPE" in k:
+            print(f"  * {k}: {v:.2f}%")
+        else:
+            print(f"  * {k}: {v:.6e}")
+        
+    with open(report_file, "a", encoding="utf-8") as f:
+        f.write(f"\n=== PORÓWNANIE Z MES (E={e_test}, siatka {resolution}x{resolution}) ===\n")
+        for k, v in stats.items():
+             if "MAPE" in k:
+                f.write(f" * {k}: {v:.2f}%\n")
+             else:
+                f.write(f" * {k}: {v:.6e}\n")
+            
+    # Krok 4: Transformacja macierzy do [x_idx, y_idx] na potrzeby VTK i plotera
+    diff_u_b_2d = diff_u_b.reshape(resolution, resolution).T
+    diff_v_b_2d = diff_v_b.reshape(resolution, resolution).T
+    diff_u_p_2d = diff_u_p.reshape(resolution, resolution).T
+    diff_v_p_2d = diff_v_p.reshape(resolution, resolution).T
+    
+    save_mes_difference_plot(diff_u_b_2d, diff_v_b_2d, diff_u_p_2d, diff_v_p_2d, e_test)
+    
+    # Krok 5: Eksport do ParaView
+    vtk_base_diff = f"models/paraview/baseline/diff_mes_percent_baseline_E{e_test}.vtk"
+    vtk_param_diff = f"models/paraview/param/diff_mes_percent_param_E{e_test}.vtk"
+    export_to_vtk(vtk_base_diff, diff_u_b_2d, diff_v_b_2d, resolution, length=1.0)
+    export_to_vtk(vtk_param_diff, diff_u_p_2d, diff_v_p_2d, resolution, length=1.0)
+    print(f" [INFO] Wyeksportowano mapy różnic MES-PINN do formatu VTK w: models/paraview/")
 
 def export_to_vtk(filename, u, v, resolution, length=1.0):
     """
@@ -402,6 +673,7 @@ if __name__ == "__main__":
     EPOCHS_TO_TRAIN = 30000
     TRAINING_REPORT_FILE = "models/reports/training_report.txt"
     TESTING_REPORT_FILE = "models/reports/testing_report.txt"
+    MES_COMPARISON_RES = 100 # Gęstość siatki dla porównań z MES (zwiększ jeśli masz więcej RAM-u, np. do 1000)
 
     os.makedirs("models", exist_ok=True)
     os.makedirs("models/reports", exist_ok=True)
@@ -432,7 +704,7 @@ if __name__ == "__main__":
     with open(TESTING_REPORT_FILE, "a", encoding="utf-8") as f:
         f.write("\nSTATYSTYKI BŁĘDU (EWALUACJA):\n")
 
-    # 2. Pętla przez materiały: trening dedykowanych baseline i porównanie
+    # 2. Pętla przez materiały: trening dedykowanych baseline, ewaluacja PINN, oraz porównanie MES
     for e_val in MATERIALS_E:
         model_baseline = base.PINN(base.LAYERS, base.NEURONS_PER_LAYER).to(device)
         baseline_path = f"models/models_baseline/baseline_e{e_val}.pth"
@@ -444,9 +716,11 @@ if __name__ == "__main__":
             model_baseline, time_b = train_and_save_baseline(e_val, EPOCHS_TO_TRAIN)
             with open(TRAINING_REPORT_FILE, "a", encoding="utf-8") as f:
                 f.write(f"  - Model Baseline (E={e_val}): {time_b:.2f} s\n")
+        
         u_p_list, v_p_list = [], []
         u_b_list, v_b_list = [], []
-        # Uruchomienie porównania
+        
+        # Uruchomienie porównania między dwoma sieciami PINN
         for i in range(5):
             ub, vb, up, vp = evaluate_and_compare(model_baseline, model_param, e_test=e_val, iter=i, report_file=TESTING_REPORT_FILE)
             u_b_list.append(ub)
@@ -479,11 +753,13 @@ if __name__ == "__main__":
         # 5. Eksport średnich wyników do ParaView (VTK)
         vtk_base_file = f"models/paraview/baseline/displacement_baseline_E{e_val}.vtk"
         vtk_param_file = f"models/paraview/param/displacement_param_E{e_val}.vtk"
-        
         export_to_vtk(vtk_base_file, u_b_avg, v_b_avg, resolution=1000, length=1.0)
         export_to_vtk(vtk_param_file, u_p_avg, v_p_avg, resolution=1000, length=1.0)
-        print(f" [INFO] Zapisano pliki VTK dla ParaView: {vtk_base_file}, {vtk_param_file}")
+        print(f" [INFO] Zapisano uśrednione pliki przemieszczeń PINN (VTK): {vtk_base_file}, {vtk_param_file}")
+        
+        # ---- NOWE: Porównanie gęstych wyników z MES (Z wykresem heatmap i eksportem VTK) ----
+        evaluate_and_compare_with_fem(model_baseline, model_param, e_test=e_val, report_file=TESTING_REPORT_FILE, resolution=MES_COMPARISON_RES)
     
     print(f"\n[SUKCES] Pełny raport z testów został zapisany w pliku: {TESTING_REPORT_FILE}")
     evaluate_losses_and_plot(MATERIALS_E, dense_res=100, device=device)
-    print(f"\nWygenerowano wykresy słupkowe")
+    print(f"\nWygenerowano wykresy słupkowe z podsumowaniem błędów.")
